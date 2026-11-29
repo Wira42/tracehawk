@@ -4,3 +4,4 @@ build-cuda/
 DeepPCB/
 __pycache__/
 linux-port.patch
+scan-shared.patch

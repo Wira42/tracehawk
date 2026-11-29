@@ -1,5 +1,7 @@
 #include "serial.hpp"
 #include <limits>
+#include <random>
+#include <vector>
 #include <stdexcept>
 
 int main() {
@@ -71,6 +73,50 @@ int main() {
         }
         if (!caught) {
             throw std::runtime_error("Worker inference error did not propagate");
+        }
+    }
+
+    // scan_shared must reproduce scan exactly (positions, classes and bit-identical scores).
+    {
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> weight(-0.3f, 0.3f);
+        pcb::Weights random{};
+        for (auto& value : random.values) {
+            value = weight(rng);
+        }
+        struct Size { int width, height; };
+        for (const Size size : {Size{32, 32}, Size{40, 40}, Size{96, 80}, Size{133, 101}}) {
+            std::vector<std::uint8_t> test(std::size_t(size.width) * size.height), ref(test.size());
+            for (auto& v : test) v = std::uint8_t(rng());
+            for (auto& v : ref) v = std::uint8_t(rng());
+            for (int stride : {2, 4, 5, 8, 12}) {  // 2 and 5 exercise the fallback path
+                for (float threshold : {0.f, .5f}) {
+                    const auto expected = pcb::scan(random, test.data(), ref.data(), size.width,
+                                                    size.height, stride, threshold);
+                    same(expected, pcb::scan_shared(random, test.data(), ref.data(), size.width,
+                                                    size.height, stride, threshold));
+                    for (const auto schedule : {pcb::Schedule::static_rows, pcb::Schedule::dynamic_rows}) {
+                        for (int threads : {1, 2, 4, 8}) {
+                            int team_size = 0;
+                            same(expected, pcb::scan_shared_openmp(random, test.data(), ref.data(),
+                                     size.width, size.height, stride, threshold, threads,
+                                     schedule, team_size));
+                            if (team_size < 1 || team_size > threads) {
+                                throw std::runtime_error("Unexpected shared team size");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bool caught = false;
+        try {
+            pcb::scan_shared(random, nullptr, nullptr, 31, 40, 4, .5f);
+        } catch (const std::invalid_argument&) {
+            caught = true;
+        }
+        if (!caught) {
+            throw std::runtime_error("scan_shared must reject images smaller than 32x32");
         }
     }
 }

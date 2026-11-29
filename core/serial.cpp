@@ -200,6 +200,165 @@ std::vector<Detection> scan_openmp(const Weights& weights, const std::uint8_t* t
     return candidates;
 }
 
+namespace {
+// 3x3 valid convolution + ReLU + 2x2 max-pool over a whole feature map. Output layout is
+// [channel][y][x] with row stride pw. The summation order matches conv_pool, so results are
+// bit-identical to the per-window path.
+void conv_pool_map(const float* in, int in_ch, std::size_t ch_stride, int row_stride, int out_ch,
+                   int ph, int pw, const float* weights, float* out, int threads, Schedule schedule) {
+    const float* bias = weights + out_ch * in_ch * 9;
+    const auto job = [&](int j) {
+        const int c = j / ph, y = j % ph;
+        for (int x = 0; x < pw; ++x) {
+            float best = 0;
+            for (int dy = 0; dy < 2; ++dy) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    float value = bias[c];
+                    for (int i = 0; i < in_ch; ++i) {
+                        for (int ky = 0; ky < 3; ++ky) {
+                            for (int kx = 0; kx < 3; ++kx) {
+                                value += in[i * ch_stride + std::size_t(2*y + dy + ky) * row_stride + 2*x + dx + kx]
+                                       * weights[(c * in_ch + i) * 9 + ky * 3 + kx];
+                            }
+                        }
+                    }
+                    best = std::max(best, value);
+                }
+            }
+            out[(std::size_t(c) * ph + y) * pw + x] = best;
+        }
+    };
+    const int jobs = out_ch * ph;
+    if (threads > 1 && schedule == Schedule::dynamic_rows) {
+        #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
+        for (int j = 0; j < jobs; ++j) {
+            job(j);
+        }
+    } else if (threads > 1) {
+        #pragma omp parallel for num_threads(threads) schedule(static)
+        for (int j = 0; j < jobs; ++j) {
+            job(j);
+        }
+    } else {
+        for (int j = 0; j < jobs; ++j) {
+            job(j);
+        }
+    }
+}
+
+std::vector<Detection> scan_shared_impl(const Weights& weights, const std::uint8_t* test,
+                                        const std::uint8_t* reference, int width, int height,
+                                        int stride, float threshold, int threads,
+                                        Schedule schedule, int& team_size) {
+    if (threads < 1) {
+        throw std::invalid_argument("Thread count must be positive");
+    }
+    team_size = 1;
+    if (stride % 4 != 0) {  // pooling grids would not line up: use the per-window path
+        return threads > 1 ? scan_openmp(weights, test, reference, width, height, stride,
+                                         threshold, threads, schedule, team_size)
+                           : scan(weights, test, reference, width, height, stride, threshold);
+    }
+    const int columns = grid_size(width, stride);
+    const int rows = grid_size(height, stride);
+    const float* values = weights.values.data();
+
+    const std::ptrdiff_t pixels = std::ptrdiff_t(width) * height;
+    std::vector<float> image(2 * std::size_t(pixels));
+    #pragma omp parallel for num_threads(threads) schedule(static) if(threads > 1)
+    for (std::ptrdiff_t i = 0; i < pixels; ++i) {
+        image[i] = test[i] / 255.0f;
+        image[pixels + i] = reference[i] / 255.0f;
+    }
+    const int pw = (width - 2) / 2, ph = (height - 2) / 2;   // pooled conv1 map
+    const int qw = (pw - 2) / 2, qh = (ph - 2) / 2;          // pooled conv2 map
+    std::vector<float> first(8 * std::size_t(ph) * pw);
+    std::vector<float> second(16 * std::size_t(qh) * qw);
+    conv_pool_map(image.data(), 2, std::size_t(pixels), width, 8, ph, pw, values,
+                  first.data(), threads, schedule);
+    conv_pool_map(first.data(), 8, std::size_t(ph) * pw, pw, 16, qh, qw, values + 152,
+                  second.data(), threads, schedule);
+
+    struct Row {
+        std::vector<Detection> candidates;
+        std::exception_ptr error;
+    };
+    std::vector<Row> results(rows);
+    const auto process = [&](int row) {
+        if (row == 0) {
+            team_size = omp_get_num_threads();
+        }
+        try {
+            const int y = row * stride;
+            std::array<float, 576> features;
+            for (int column = 0; column < columns; ++column) {
+                const int x = column * stride;
+                const float* crop = second.data() + std::size_t(y / 4) * qw + x / 4;
+                for (int c = 0; c < 16; ++c) {
+                    for (int j = 0; j < 6; ++j) {
+                        for (int i = 0; i < 6; ++i) {
+                            features[c * 36 + j * 6 + i] =
+                                crop[(std::size_t(c) * qh + j) * qw + i];
+                        }
+                    }
+                }
+                Scores scores;
+                for (int label = 0; label < 3; ++label) {
+                    float score = values[3048 + label];
+                    for (int i = 0; i < 576; ++i) {
+                        score += features[i] * values[1320 + 576 * label + i];
+                    }
+                    scores[label] = score;
+                }
+                validate_scores(scores);
+                collect_detection(scores, x, y, threshold, results[row].candidates);
+            }
+        } catch (...) {
+            results[row].error = std::current_exception();
+        }
+    };
+    if (threads > 1 && schedule == Schedule::dynamic_rows) {
+        #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
+        for (int row = 0; row < rows; ++row) {
+            process(row);
+        }
+    } else if (threads > 1) {
+        #pragma omp parallel for num_threads(threads) schedule(static)
+        for (int row = 0; row < rows; ++row) {
+            process(row);
+        }
+    } else {
+        for (int row = 0; row < rows; ++row) {
+            process(row);
+        }
+    }
+    std::vector<Detection> candidates;
+    for (const auto& row : results) {
+        if (row.error) {
+            std::rethrow_exception(row.error);
+        }
+        candidates.insert(candidates.end(), row.candidates.begin(), row.candidates.end());
+    }
+    return candidates;
+}
+}
+
+std::vector<Detection> scan_shared(const Weights& weights, const std::uint8_t* test,
+                                   const std::uint8_t* reference, int width, int height,
+                                   int stride, float threshold) {
+    int team_size = 1;
+    return scan_shared_impl(weights, test, reference, width, height, stride, threshold, 1,
+                            Schedule::static_rows, team_size);
+}
+
+std::vector<Detection> scan_shared_openmp(const Weights& weights, const std::uint8_t* test,
+                                          const std::uint8_t* reference, int width, int height,
+                                          int stride, float threshold, int threads,
+                                          Schedule schedule, int& team_size) {
+    return scan_shared_impl(weights, test, reference, width, height, stride, threshold, threads,
+                            schedule, team_size);
+}
+
 std::vector<Detection> suppress(std::vector<Detection> candidates, float cutoff) {
     std::stable_sort(candidates.begin(), candidates.end(),
                      [](const Detection& a, const Detection& b) { return a.score > b.score; });

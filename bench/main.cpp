@@ -107,7 +107,7 @@ Image decode(const std::filesystem::path& path) {
 
 void usage() {
     std::cout << "pcb_cli detect --weights FILE --test IMAGE --ref IMAGE "
-                 "[--stride 4] [--threshold 0.50] [--nms-iou 0.30] [--warmup 0] [--runs 1] [--backend serial|openmp|cuda] [--threads 4] [--schedule static|dynamic]\n"
+                 "[--stride 4] [--threshold 0.50] [--nms-iou 0.30] [--warmup 0] [--runs 1] [--backend serial|openmp|serial-shared|openmp-shared|cuda] [--threads 4] [--schedule static|dynamic]\n"
                  "pcb_cli logits --weights FILE --patch FILE [--backend serial|cuda]\n"
                  "CUDA options for either command: [--cuda-variant baseline|shared-weights|tiled|streams|cooperative]\n";
 }
@@ -174,15 +174,17 @@ void detect(Options options, const pcb::Weights& weights, double load_ms) {
     const float nms = parse_number(take(options, L"--nms-iou", L"0.30"), 0.f, 1.f);
     const auto backend = take(options, L"--backend", L"serial");
     const bool cuda = backend == L"cuda";
-    if (backend != L"serial" && backend != L"openmp" && !cuda) {
-        throw std::invalid_argument("Backend must be serial, openmp, or cuda");
+    if (backend != L"serial" && backend != L"openmp" && backend != L"serial-shared" &&
+        backend != L"openmp-shared" && !cuda) {
+        throw std::invalid_argument("Backend must be serial, openmp, serial-shared, openmp-shared, or cuda");
     }
+    const bool shared = backend == L"serial-shared" || backend == L"openmp-shared";
 #ifndef PCB_ENABLE_CUDA
     if (cuda) {
         throw std::invalid_argument(cuda_disabled);
     }
 #endif
-    const bool parallel = backend == L"openmp";
+    const bool parallel = backend == L"openmp" || backend == L"openmp-shared";
     int threads = 1;
     auto schedule = pcb::Schedule::static_rows;
     if (parallel) {
@@ -238,7 +240,10 @@ void detect(Options options, const pcb::Weights& weights, double load_ms) {
 #ifdef PCB_ENABLE_CUDA
             scanner ? scanner->scan(threshold) :
 #endif
-            parallel
+            shared
+            ? pcb::scan_shared_openmp(weights, test.pixels.data(), ref.pixels.data(), test.width,
+                                      test.height, stride, threshold, threads, schedule, team_size)
+            : parallel
             ? pcb::scan_openmp(weights, test.pixels.data(), ref.pixels.data(), test.width,
                                test.height, stride, threshold, threads, schedule, team_size)
             : pcb::scan(weights, test.pixels.data(), ref.pixels.data(), test.width,
@@ -263,7 +268,8 @@ void detect(Options options, const pcb::Weights& weights, double load_ms) {
     std::cout << "{\"width\":" << test.width << ",\"height\":" << test.height
               << ",\"stride\":" << stride << ",\"window_count\":" << windows
               << ",\"weight_load_ms\":" << load_ms << ",\"image_decode_ms\":" << decode_ms
-              << ",\"backend\":\"" << (cuda ? "cuda" : parallel ? "openmp" : "serial") << "\"";
+              << ",\"backend\":\"" << (cuda ? "cuda" : parallel ? (shared ? "openmp-shared" : "openmp")
+                                         : (shared ? "serial-shared" : "serial")) << "\"";
 #ifdef PCB_ENABLE_CUDA
     if (cuda) {
         std::cout << ",\"cuda_setup_ms\":" << cuda_setup_ms
