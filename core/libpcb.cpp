@@ -8,6 +8,12 @@
 #include <stdexcept>
 #include <utility>
 
+#ifdef _WIN32
+#define PCB_EXPORT extern "C" __declspec(dllexport)
+#else
+#define PCB_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
 struct Box {
     int x, y, w, h, class_id;
     float score;
@@ -17,7 +23,7 @@ struct Timings {
     double scan_ms, total_ms, cuda_setup_ms;
 };
 
-extern "C" __declspec(dllexport) unsigned pcb_backends() noexcept {
+PCB_EXPORT unsigned pcb_backends() noexcept {
 #ifdef PCB_ENABLE_CUDA
     return 7;
 #else
@@ -25,7 +31,7 @@ extern "C" __declspec(dllexport) unsigned pcb_backends() noexcept {
 #endif
 }
 
-extern "C" __declspec(dllexport) int detect_defects(
+PCB_EXPORT int detect_defects(
     const std::uint8_t* test, std::size_t test_size,
     const std::uint8_t* reference, std::size_t reference_size,
     int width, int height, const wchar_t* weights_path, int mode, int stride, int threads,

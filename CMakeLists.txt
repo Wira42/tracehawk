@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(pcb LANGUAGES CXX)
 
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)  # pcb_core (static) is linked into libpcb (shared)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 
 add_library(pcb_core STATIC core/serial.cpp)
@@ -19,9 +24,21 @@ if(PCB_ENABLE_CUDA)
 endif()
 
 add_executable(pcb_cli bench/main.cpp)
-target_link_libraries(pcb_cli PRIVATE pcb_core windowscodecs ole32)
+if(WIN32)
+    target_link_libraries(pcb_cli PRIVATE pcb_core windowscodecs ole32)
+else()
+    # Linux: image decoding uses the single-header stb_image (public domain).
+    if(NOT EXISTS "${CMAKE_SOURCE_DIR}/third_party/stb_image.h")
+        message(FATAL_ERROR "Missing third_party/stb_image.h. Run:\n"
+            "  mkdir -p third_party && wget -O third_party/stb_image.h "
+            "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h")
+    endif()
+    target_include_directories(pcb_cli PRIVATE third_party)
+    target_link_libraries(pcb_cli PRIVATE pcb_core)
+endif()
 
 add_library(libpcb SHARED core/libpcb.cpp)
+set_target_properties(libpcb PROPERTIES PREFIX "")  # libpcb.so / libpcb.dll, not liblibpcb.so
 target_link_libraries(libpcb PRIVATE pcb_core)
 
 include(CTest)

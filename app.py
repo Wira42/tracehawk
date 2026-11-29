@@ -1,5 +1,6 @@
 """Local Gradio interface for the native PCB detector."""
 import ctypes as ct
+import sys
 from pathlib import Path
 
 import gradio as gr
@@ -19,6 +20,13 @@ class Box(ct.Structure):
 
 class Timings(ct.Structure):
     _fields_ = [(name, ct.c_double) for name in ("scan_ms", "total_ms", "cuda_setup_ms")]
+
+
+def library_path(root, directory):
+    """Windows (Visual Studio) puts the DLL in Release/; Linux makefiles put the .so next to the build."""
+    if sys.platform == "win32":
+        return root / directory / "Release/libpcb.dll"
+    return root / directory / "libpcb.so"
 
 
 def load_library(path):
@@ -98,13 +106,13 @@ def main():
     errors = []
     for directory in ("build-cuda", "build"):
         try:
-            library = load_library(root / directory / "Release/libpcb.dll")
+            library = load_library(library_path(root, directory))
             break
         except (OSError, AttributeError) as error:
             errors.append(str(error))
     else:
-        raise SystemExit("Build libpcb.dll first. See README.md.\n" + "\n".join(errors))
-    if errors and (root / "build-cuda/Release/libpcb.dll").is_file():
+        raise SystemExit("Build libpcb (libpcb.dll / libpcb.so) first. See README.md.\n" + "\n".join(errors))
+    if errors and library_path(root, "build-cuda").is_file():
         print(f"Could not load the CUDA DLL. Using the CPU DLL. {errors[0]}")
     capabilities = library.pcb_backends()
     backends = [name for i, name in enumerate(BACKENDS) if capabilities & (1 << i)]
@@ -116,7 +124,7 @@ def main():
         except (ValueError, OSError) as error:
             backends.remove("cuda")
             cuda_warning = f"CUDA warmup failed. {error}"
-    elif (root / "build-cuda/Release/libpcb.dll").is_file() and errors:
+    elif library_path(root, "build-cuda").is_file() and errors:
         cuda_warning = f"CUDA DLL could not load. {errors[0]}"
 
     examples = []

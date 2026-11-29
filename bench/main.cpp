@@ -1,7 +1,16 @@
+#ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#else
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_ONLY_BMP
+#include "stb_image.h"
+#include <cstdlib>
+#endif
 #include "serial.hpp"
 #ifdef PCB_ENABLE_CUDA
 #include "cuda.hpp"
@@ -17,6 +26,7 @@ constexpr auto cuda_disabled = "CUDA backend requires a build with -DPCB_ENABLE_
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <climits>
 #include <type_traits>
 #include <stdexcept>
@@ -25,11 +35,25 @@ constexpr auto cuda_disabled = "CUDA backend requires a build with -DPCB_ENABLE_
 
 namespace {
 using Clock = std::chrono::steady_clock;
-using Microsoft::WRL::ComPtr;
 
 double ms(Clock::time_point start, Clock::time_point end = Clock::now()) {
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
+
+struct Image {
+    int width, height;
+    std::vector<std::uint8_t> pixels;
+};
+
+void check_size(unsigned long long width, unsigned long long height) {
+    if (width < 32 || height < 32 || width > INT_MAX || height > INT_MAX ||
+        width * height > std::numeric_limits<unsigned>::max()) {
+        throw std::runtime_error("Image dimensions are unsupported");
+    }
+}
+
+#ifdef _WIN32
+using Microsoft::WRL::ComPtr;
 
 void check(HRESULT result, const char* message) {
     if (FAILED(result)) {
@@ -42,11 +66,6 @@ struct ComSession {
     ~ComSession() { CoUninitialize(); }
 };
 
-struct Image {
-    int width, height;
-    std::vector<std::uint8_t> pixels;
-};
-
 Image decode(IWICImagingFactory* factory, const std::filesystem::path& path) {
     ComPtr<IWICBitmapDecoder> decoder;
     check(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
@@ -56,10 +75,7 @@ Image decode(IWICImagingFactory* factory, const std::filesystem::path& path) {
     check(decoder->GetFrame(0, &frame), "Cannot read image frame");
     UINT width = 0, height = 0;
     check(frame->GetSize(&width, &height), "Cannot read image dimensions");
-    if (width < 32 || height < 32 || width > INT_MAX || height > INT_MAX ||
-        std::uint64_t(width) * height > std::numeric_limits<UINT>::max()) {
-        throw std::runtime_error("Image dimensions are unsupported");
-    }
+    check_size(width, height);
     ComPtr<IWICFormatConverter> converter;
     check(factory->CreateFormatConverter(&converter), "Cannot create grayscale converter");
     check(converter->Initialize(frame.Get(), GUID_WICPixelFormat8bppGray, WICBitmapDitherTypeNone,
@@ -70,6 +86,24 @@ Image decode(IWICImagingFactory* factory, const std::filesystem::path& path) {
           "Cannot decode image pixels");
     return image;
 }
+#else
+// Same grayscale formula as Pillow's convert("L"): (19595 R + 38470 G + 7471 B + 0x8000) >> 16.
+Image decode(const std::filesystem::path& path) {
+    int width = 0, height = 0, channels = 0;
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> rgb(
+        stbi_load(path.string().c_str(), &width, &height, &channels, 3), &stbi_image_free);
+    if (!rgb) {
+        throw std::runtime_error(std::string("Cannot open image: ") + stbi_failure_reason());
+    }
+    check_size(width, height);
+    Image image{width, height, std::vector<std::uint8_t>(std::size_t(width) * height)};
+    for (std::size_t i = 0; i < image.pixels.size(); ++i) {
+        const unsigned r = rgb.get()[3 * i], g = rgb.get()[3 * i + 1], b = rgb.get()[3 * i + 2];
+        image.pixels[i] = std::uint8_t((19595 * r + 38470 * g + 7471 * b + 0x8000) >> 16);
+    }
+    return image;
+}
+#endif
 
 void usage() {
     std::cout << "pcb_cli detect --weights FILE --test IMAGE --ref IMAGE "
@@ -168,12 +202,17 @@ void detect(Options options, const pcb::Weights& weights, double load_ms) {
     require_empty(options);
 
     const auto decode_start = Clock::now();
+#ifdef _WIN32
     ComSession com;
     ComPtr<IWICImagingFactory> factory;
     check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                            IID_PPV_ARGS(factory.GetAddressOf())), "Cannot create WIC factory");
     const Image test = decode(factory.Get(), test_path);
     const Image ref = decode(factory.Get(), ref_path);
+#else
+    const Image test = decode(test_path);
+    const Image ref = decode(ref_path);
+#endif
     const double decode_ms = ms(decode_start);
     if (test.width != ref.width || test.height != ref.height) {
         throw std::invalid_argument("Test and reference dimensions must match");
@@ -291,7 +330,8 @@ void detect(Options options, const pcb::Weights& weights, double load_ms) {
 }
 }
 
-int wmain(int argc, wchar_t** argv) {
+namespace {
+int run(int argc, wchar_t** argv) {
     try {
         if (argc == 2 && std::wstring(argv[1]) == L"--help") {
             usage();
@@ -350,5 +390,26 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "pcb_cli: " << error.what() << '\n';
         return 1;
     }
+    return 0;
+}
 }
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return run(argc, argv); }
+#else
+int main(int argc, char** argv) {
+    std::vector<std::wstring> storage;
+    std::vector<wchar_t*> wide;
+    for (int i = 0; i < argc; ++i) {
+        std::wstring text(std::mbstowcs(nullptr, argv[i], 0) + 1, L'\0');
+        if (std::mbstowcs(text.data(), argv[i], text.size()) == std::size_t(-1)) {
+            std::cerr << "pcb_cli: Invalid multibyte argument\n";
+            return 1;
+        }
+        text.pop_back();
+        storage.push_back(std::move(text));
+    }
+    for (auto& text : storage) wide.push_back(text.data());
+    return run(argc, wide.data());
+}
+#endif
