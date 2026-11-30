@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 import gradio as gr
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 
 BACKENDS = ("serial", "openmp", "cuda")
@@ -81,20 +81,39 @@ def infer(library, weights, test_pixels, ref_pixels, width, height, backend, str
     return boxes[:count.value], timing
 
 
+def label_font(size=14):
+    """Pillow >= 10.1 can scale its built-in font; older versions fall back to the tiny default."""
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def draw_number(draw, font, number, x, y, color):
+    """Draw a filled number tag at the top-left corner of a box, kept inside the image."""
+    text = str(number)
+    left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+    tag_w, tag_h = right - left + 6, bottom - top + 6
+    tag_y = y - tag_h if y - tag_h >= 0 else y
+    draw.rectangle((x, tag_y, x + tag_w - 1, tag_y + tag_h - 1), fill=color)
+    draw.text((x + 3 - left, tag_y + 3 - top), text, fill="white", font=font)
+
+
 def detect(library, weights, pair, backend, stride, threads, confidence=MIN_CONFIDENCE):
     source, test_pixels, ref_pixels = pair
     overlay = source.copy()
     boxes, timing = infer(library, weights, test_pixels, ref_pixels, *source.size,
                           backend, stride, threads)
     draw = ImageDraw.Draw(overlay)
+    font = label_font()
     rows = []
-    for box in boxes:
-        if box.score < confidence:
-            continue
+    for box in (b for b in boxes if b.score >= confidence):
         x, y, w, h = box.x, box.y, box.w, box.h
         label, color = {1: ("Open", "#008cff"), 2: ("Short", "#ff8c00")}[box.class_id]
+        number = len(rows) + 1
         draw.rectangle((x, y, x + w - 1, y + h - 1), outline=color, width=2)
-        rows.append([label, box.score, x, y, w, h])
+        draw_number(draw, font, number, x, y, color)
+        rows.append([number, label, box.score, x, y, w, h])
 
     return overlay, rows, timing
 
@@ -203,8 +222,8 @@ def main():
         status = gr.Textbox(label="Result", interactive=False)
         with gr.Row():
             overlay = gr.Image(label="Detected defects", format="png", interactive=False)
-            table = gr.Dataframe(headers=["Class", "Confidence", "X", "Y", "Width", "Height"],
-                                 datatype=["str", "number", "number", "number", "number", "number"],
+            table = gr.Dataframe(headers=["No.", "Class", "Confidence", "X", "Y", "Width", "Height"],
+                                 datatype=["number", "str", "number", "number", "number", "number", "number"],
                                  interactive=False)
         with gr.Row():
             comparison_images = [
