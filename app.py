@@ -10,6 +10,8 @@ from PIL import Image, ImageDraw
 BACKENDS = ("serial", "openmp", "cuda")
 STRIDES = (2, 4, 8)
 THREAD_COUNTS = (1, 2, 4, 8, 16)
+# The native library already discards windows below 0.50, so the slider can only raise the cutoff.
+MIN_CONFIDENCE = 0.50
 
 
 class Box(ct.Structure):
@@ -79,7 +81,7 @@ def infer(library, weights, test_pixels, ref_pixels, width, height, backend, str
     return boxes[:count.value], timing
 
 
-def detect(library, weights, pair, backend, stride, threads):
+def detect(library, weights, pair, backend, stride, threads, confidence=MIN_CONFIDENCE):
     source, test_pixels, ref_pixels = pair
     overlay = source.copy()
     boxes, timing = infer(library, weights, test_pixels, ref_pixels, *source.size,
@@ -87,6 +89,8 @@ def detect(library, weights, pair, backend, stride, threads):
     draw = ImageDraw.Draw(overlay)
     rows = []
     for box in boxes:
+        if box.score < confidence:
+            continue
         x, y, w, h = box.x, box.y, box.w, box.h
         label, color = {1: ("Open", "#008cff"), 2: ("Short", "#ff8c00")}[box.class_id]
         draw.rectangle((x, y, x + w - 1, y + h - 1), outline=color, width=2)
@@ -134,14 +138,14 @@ def main():
         if all(path.is_file() for path in paths):
             examples.append([str(path) for path in paths])
 
-    def run(test, reference, backend, stride, threads):
+    def run(test, reference, backend, stride, threads, confidence):
         if backend not in backends:
             return None, [], "Select an available backend."
         try:
             overlay, rows, timing = detect(library, weights, read_pair(test, reference),
-                                           backend, stride, threads)
+                                           backend, stride, threads, confidence)
             count = f"Defects detected: {len(rows)}." if rows else "No defects detected."
-            status = f"{count} {backend} · Scan {timing.scan_ms:.2f} ms"
+            status = f"{count} {backend} · Confidence ≥ {confidence:.2f} · Scan {timing.scan_ms:.2f} ms"
             if backend == "cuda":
                 status += f" · CUDA setup {timing.cuda_setup_ms:.2f} ms"
             return overlay, rows, status
@@ -152,7 +156,7 @@ def main():
         except ValueError as error:
             return None, [], str(error)
 
-    def compare(test, reference, stride, threads):
+    def compare(test, reference, stride, threads, confidence):
         overlays = [None] * len(backends)
         try:
             pair = read_pair(test, reference)
@@ -163,7 +167,7 @@ def main():
         serial_ms = None
         for i, backend in enumerate(backends):
             try:
-                overlays[i], rows, timing = detect(library, weights, pair, backend, stride, threads)
+                overlays[i], rows, timing = detect(library, weights, pair, backend, stride, threads, confidence)
             except (ValueError, OSError, MemoryError) as error:
                 summary.append([backend, None, None, None, None, None, str(error) or "Detection failed."])
                 continue
@@ -190,6 +194,9 @@ def main():
             backend = gr.Dropdown(backends, value="serial", label="Backend")
             stride = gr.Dropdown(list(STRIDES), value=4, label="Stride")
             threads = gr.Dropdown(list(THREAD_COUNTS), value=4, label="OpenMP threads")
+        confidence = gr.Slider(MIN_CONFIDENCE, 0.99, value=MIN_CONFIDENCE, step=0.01,
+                               label="Confidence threshold",
+                               info="Only show detections with confidence at or above this value.")
         with gr.Row():
             button = gr.Button("Detect", variant="primary")
             compare_button = gr.Button("Compare backends")
@@ -210,9 +217,9 @@ def main():
             interactive=False,
         )
         comparison_status = gr.Textbox(label="Comparison error", interactive=False)
-        button.click(run, [test, reference, backend, stride, threads], [overlay, table, status],
+        button.click(run, [test, reference, backend, stride, threads, confidence], [overlay, table, status],
                      concurrency_id="detector", concurrency_limit=1)
-        compare_button.click(compare, [test, reference, stride, threads],
+        compare_button.click(compare, [test, reference, stride, threads, confidence],
                              [*comparison_images, comparison_table, comparison_status],
                              concurrency_id="detector", concurrency_limit=1)
     app.queue(api_open=False).launch(server_name="127.0.0.1", share=False)
