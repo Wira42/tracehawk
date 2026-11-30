@@ -1,0 +1,7 @@
+build/
+build-cuda/
+.venv/
+DeepPCB/
+__pycache__/
+linux-port.patch
+scan-shared.patch

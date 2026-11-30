@@ -2,6 +2,19 @@
 
 Run the training notebook to produce artifacts/weights.bin and artifacts/parity_fixture.npz.
 
+## Build on Ubuntu/Linux
+
+```bash
+sudo apt install -y build-essential cmake python3-venv wget
+mkdir -p third_party && wget -O third_party/stb_image.h https://raw.githubusercontent.com/nothings/stb/master/stb_image.h
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+python3 bench/check_parity.py build/pcb_cli --artifacts .
+```
+
+On Linux there is no `Release/` folder and no `.exe`: the binaries are `build/pcb_cli` and `build/libpcb.so`. Images are decoded with stb_image (JPEG/PNG/BMP), using the same grayscale formula as Pillow; JPEG decoders can differ by a level or two, so scores may differ by about 1e-4. For CUDA use `-DPCB_ENABLE_CUDA=ON` with `build-cuda`. The PowerShell scripts in `bench/` are Windows-only.
+
 ## Build the serial CLI
 
 Use Visual Studio 2022 with the Desktop development with C++ workload, Windows SDK, and CMake. From Developer PowerShell at the project root:
