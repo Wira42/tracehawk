@@ -116,3 +116,48 @@ python -m venv .venv
 Open the local URL printed by Gradio. Upload an aligned test and reference pair, select a backend, and click **Detect**. For the sample above, upload `20085291_test.jpg` and `20085291_temp.jpg`. Blue boxes mark opens and orange boxes mark shorts. Gradio tries `build-cuda/Release/libpcb.dll` first, then `build/Release/libpcb.dll`. CUDA appears when the loaded DLL was built with CUDA enabled.
 
 If the DeepPCB samples are installed, select an example to fill both image inputs. Set the stride and OpenMP thread count, then click **Detect** for one backend or **Compare backends** for side-by-side overlays. Comparison speedup uses native scan plus NMS time relative to serial. CUDA setup is shown separately. The app warms up CUDA before launch when available and displays a message if warmup fails.
+
+## Detection accuracy
+
+`bench/accuracy.py` scores detections against the DeepPCB annotations (`<id>.txt` in the `_not` folder,
+one `x1 y1 x2 y2 label` per line). Labels 1 (open) and 2 (short) are scored; labels 3–6 are defect types
+the model does not know, and a detection on one of them is left out of precision. A 32 × 32 detection is
+correct when the centre of an unmatched defect of the same class lies inside it (one-to-one, by confidence).
+A second box on an already matched defect counts as a false positive.
+
+- **Precision**: share of the detections that are real open/short defects.
+- **Recall**: share of the annotated open/short defects that were found.
+- **F1**: the harmonic mean of the two, reported as the single accuracy percentage.
+
+Whole test split (500 pairs; detections are identical for every backend):
+
+```bash
+python3 bench/eval_accuracy.py --data DeepPCB/PCBData --threshold 0.99
+```
+
+It writes `results/accuracy.csv` (per image) and `results/accuracy_summary.json`. The Gradio app shows
+that summary at the top, finds the annotation of a DeepPCB pair by its ID (or takes an uploaded `.txt`),
+draws annotated open/short defects in green and other types in gray, marks every detection as
+correct, false alarm, or other defect type, and adds an F1 column to **Compare backends**.
+
+### Retrained model for full-image scanning
+
+`train_cnn.ipynb` trains on centred defect patches and only three random normal patches per image,
+so the full scan raises many false alarms. `train_cnn_hardneg.py` keeps the architecture, split, and
+`weights.bin` format, adds jittered defect patches and 60 normal patches per image, mines hard
+negatives twice, and picks the threshold on the validation split. It writes `weights.bin`,
+`pcb_cnn.pt`, `parity_fixture.npz`, and `threshold.json` (read by the app as the default threshold).
+
+```bash
+python3 train_cnn_hardneg.py --data DeepPCB/PCBData --out artifacts_hardneg
+python3 bench/check_parity.py build/pcb_cli --artifacts artifacts_hardneg
+```
+
+Test split, 500 pairs, stride 4, NMS IoU 0.3:
+
+| Model | Threshold | Precision | Recall | F1 |
+|---|---|---|---|---|
+| `train_cnn.ipynb` | 0.5 | 3.8% | 99.4% | 7.4% |
+| `train_cnn_hardneg.py` | 0.99 (chosen on validation) | 46.2% | 92.2% | 61.6% |
+
+Scan time does not depend on the weight values, so the speed benchmarks are unchanged.
