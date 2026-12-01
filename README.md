@@ -1,23 +1,10 @@
-# PCB defect inspection
+# TraceHawk
 
-Run the training notebook to produce artifacts/weights.bin and artifacts/parity_fixture.npz.
+Inspect aligned PCB test and reference images for broken traces (*opens*) and unintended bridges (*shorts*). Run the same CNN on a serial CPU, OpenMP, or CUDA.
 
-## Build on Ubuntu/Linux
+## Build
 
-```bash
-sudo apt install -y build-essential cmake python3-venv wget
-mkdir -p third_party && wget -O third_party/stb_image.h https://raw.githubusercontent.com/nothings/stb/master/stb_image.h
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-python3 bench/check_parity.py build/pcb_cli --artifacts .
-```
-
-On Linux there is no `Release/` folder and no `.exe`: the binaries are `build/pcb_cli` and `build/libpcb.so`. Images are decoded with stb_image (JPEG/PNG/BMP), using the same grayscale formula as Pillow; JPEG decoders can differ by a level or two, so scores may differ by about 1e-4. For CUDA use `-DPCB_ENABLE_CUDA=ON` with `build-cuda`. The PowerShell scripts in `bench/` are Windows-only.
-
-## Build the serial CLI
-
-Use Visual Studio 2022 with the Desktop development with C++ workload, Windows SDK, and CMake. From Developer PowerShell at the project root:
+**Windows** · Use Developer PowerShell for Visual Studio 2022 with the Desktop development with C++ workload, Windows SDK, and CMake.
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
@@ -25,82 +12,53 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-## Run and verify
+**Ubuntu/Linux** · Install `build-essential`, `cmake`, and `python3-venv`.
 
-```powershell
-$pair = "DeepPCB/PCBData/group20085/20085/20085291"
-./build/Release/pcb_cli.exe detect --weights artifacts/weights.bin --test "${pair}_test.jpg" --ref "${pair}_temp.jpg" --warmup 1 --runs 5
-python bench/check_parity.py build/Release/pcb_cli.exe
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 ```
 
-The CLI writes JSON to stdout. Use --help for options. Images must be aligned and have equal dimensions. Detections are fixed 32×32 windows with zero-based coordinates, class ID 1 for open or 2 for short, and softmax confidence. The default thresholds are starting values for validation.
+**CUDA** · Install the NVIDIA CUDA Toolkit and its Visual Studio integration on Windows. Use `build-cuda` instead of `build` in the commands above and add `-DPCB_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86-real` to the configure command. Replace `86` with your GPU's compute capability without the dot. Check it with `nvidia-smi --query-gpu=name,compute_cap --format=csv`.
 
-Scan time includes patch extraction, inference, and confidence filtering. Total time covers scan and NMS. Weight loading and decoding are reported separately. Reported standard deviations are population values. Parity uses raw fixture pixels and requires Python with NumPy.
+## Run the Gradio demo
 
-
-## Compare OpenMP with serial
-
-The build uses the MSVC OpenMP runtime. Run this from the project root on the same image pair and weights:
+Use 64-bit Python 3.10 or newer.
 
 ```powershell
-$cli = "./build/Release/pcb_cli.exe"
-$pair = "DeepPCB/PCBData/group20085/20085/20085291"
-$common = @("detect", "--weights", "artifacts/weights.bin", "--test", "${pair}_test.jpg",
-            "--ref", "${pair}_temp.jpg", "--warmup", "1", "--runs", "5")
-$serial = & $cli @common | ConvertFrom-Json
-foreach ($schedule in "static", "dynamic") {
-    foreach ($threads in 1, 2, 4, 8, 16) {
-        $parallel = & $cli @common --backend openmp --threads $threads --schedule $schedule | ConvertFrom-Json
-        [pscustomobject]@{
-            Schedule = $schedule
-            RequestedThreads = $threads
-            ActualTeams = $parallel.runs.team_size -join ","
-            MeanMs = $parallel.summary.total_ms.mean
-            Speedup = $serial.summary.total_ms.mean / $parallel.summary.total_ms.mean
-        }
-    }
-}
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-gradio.txt
+.\.venv\Scripts\python.exe app.py
 ```
 
-OpenMP defaults to four threads and static scheduling. Parallel dispatch and ordered candidate collection are included in scan time. NMS runs serially for both backends.
+On Linux:
 
-## Build and compare CUDA
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-gradio.txt
+.venv/bin/python app.py
+```
 
-Use Developer PowerShell for VS 2022 with the NVIDIA CUDA Toolkit and its Visual Studio integration installed. The `native` architecture setting below requires CMake 3.24 or newer and a visible NVIDIA GPU.
+Open the local URL, upload an aligned image pair, and click **Detect** or **Compare backends**. To enable the bundled example selector and run the benchmarks below, clone [DeepPCB](https://github.com/tangsanli5201/DeepPCB) into `DeepPCB/` at the repo root.
+
+Model weights and the parity fixture are included at the repo root. To retrain, run [train_cnn.ipynb](train_cnn.ipynb). It exports to `artifacts/`. Move the new weights to the repo root if you want the demo and benchmark scripts to pick them up.
+
+## Benchmark and verify
+
+On Windows, run from the repo root. Omit `-Cuda` to compare only serial and OpenMP.
 
 ```powershell
-cmake -S . -B build-cuda -G "Visual Studio 17 2022" -A x64 -DPCB_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build build-cuda --config Release
-ctest --test-dir build-cuda -C Release --output-on-failure
-python bench/check_parity.py build-cuda/Release/pcb_cli.exe --artifacts . --backend cuda
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\bench\compare-backends.ps1 -Cuda
-```
-
-Use `--artifacts artifacts` for the parity check if the notebook exports are in that folder. The benchmark looks for weights in the repo root first, then in `artifacts/`.
-
-CUDA setup is reported separately in `cuda_setup_ms`. CUDA scan time includes kernel execution, result transfers, and CPU confidence filtering. The benchmark reports both CUDA speedups and checks box coordinates, classes, and score differences against serial.
-
-### Measure the CUDA optimization stages
-
-Rebuild the CUDA Release target, then run the sweep from PowerShell on a machine with an accessible NVIDIA GPU:
-
-```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\bench\compare-cuda-variants.ps1
 ```
 
-The sweep compares the sample DeepPCB pair and a temporary 3 × 3 mosaic at stride 4, with one warmup and five timed runs per variant. It writes `cuda-variants.csv` and checks every result against serial. Pass `-SampleOnly -Runs 1` for a quick run or `-SampleOnly -Stride 32` to exercise the untiled fallback.
+The CUDA sweep writes `cuda-variants.csv` and checks detections against serial. Use `-SampleOnly -Runs 1` for a quick run. For CLI options, run `pcb_cli --help`. The executable is at `build/Release/pcb_cli.exe` on Windows or `build/pcb_cli` on Linux.
 
-The stages are `baseline` (one thread per window and global weights), `shared-weights`, `tiled` (shared image pixels), and `streams` (pinned result buffers and two streams). The existing `cooperative` kernel is reported separately and remains the default for the CLI and Gradio. Use `--cuda-variant NAME` with `--backend cuda` to select a stage in either CLI command.
-
-Speedup uses host wall-clock scan time. Kernel and download columns sum CUDA event durations across batches, which can overlap in the streams variant. Download timing on pageable buffers can include host staging. Use a source-level GPU profile of the tiled kernel to decide whether convolution warrants a separate im2col + GEMM experiment.
-
-Verify the trained fixture for every variant with Python and NumPy:
+Run the parity check with Python and NumPy. On Linux, use `build/pcb_cli` in place of the Windows executable.
 
 ```powershell
-foreach ($variant in 'baseline', 'shared-weights', 'tiled', 'streams', 'cooperative') {
-    python bench/check_parity.py build-cuda/Release/pcb_cli.exe --artifacts . --backend cuda --cuda-variant $variant
-    if ($LASTEXITCODE -ne 0) { throw "Parity failed for $variant." }
-}
+python bench/check_parity.py build/Release/pcb_cli.exe --artifacts .
 ```
 
 ## Local Gradio app

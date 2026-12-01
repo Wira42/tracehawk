@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import gradio as gr
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from bench.accuracy import KNOWN, evaluate, percent, read_annotations
 
@@ -14,6 +14,8 @@ BACKENDS = ("serial", "openmp", "cuda")
 STRIDES = (2, 4, 8)
 THRESHOLDS = (0.5, 0.7, 0.9, 0.95, 0.99)
 THREAD_COUNTS = (1, 2, 4, 8, 16)
+# The native library already discards windows below 0.50, so the slider can only raise the cutoff.
+MIN_CONFIDENCE = 0.50
 
 
 class Box(ct.Structure):
@@ -107,6 +109,7 @@ def detect(library, weights, pair, backend, stride, threads, truth=None, thresho
     for box, verdict in zip(boxes, outcome):
         x, y, w, h = box.x, box.y, box.w, box.h
         label, color = {1: ("Open", "#008cff"), 2: ("Short", "#ff8c00")}[box.class_id]
+        number = len(rows) + 1
         draw.rectangle((x, y, x + w - 1, y + h - 1), outline=color, width=2)
         rows.append([label, round(box.score, 4), x, y, w, h, verdict])
 
@@ -269,7 +272,7 @@ def main():
             overlay, rows, timing, counts = detect(library, weights, read_pair(test, reference),
                                                    backend, stride, threads, truth, threshold)
             count = f"Defects detected: {len(rows)}." if rows else "No defects detected."
-            status = f"{count} {backend} · Scan {timing.scan_ms:.2f} ms"
+            status = f"{count} {backend} · Confidence ≥ {confidence:.2f} · Scan {timing.scan_ms:.2f} ms"
             if backend == "cuda":
                 status += f" · CUDA setup {timing.cuda_setup_ms:.2f} ms"
             if counts is not None:
